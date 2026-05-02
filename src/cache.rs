@@ -1,13 +1,16 @@
 use crate::ignore;
 use crate::index::CodeIndex;
+use crate::models::Language;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use ::ignore::WalkBuilder;
 
 const CACHE_DIR_NAME: &str = ".codemapper";
 const CACHE_SUBDIR: &str = "cache";
@@ -134,39 +137,46 @@ impl CacheManager {
         root: &Path,
         extensions: &[&str],
     ) -> Result<HashMap<PathBuf, FileMetadata>> {
-        use walkdir::WalkDir;
-
         let mut metadata_map = HashMap::new();
 
-        for entry in WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
+        let walker = WalkBuilder::new(root)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(false)
             .filter_entry(|e| {
-                if e.file_type().is_dir() {
+                if e.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                     let dir_name = e.file_name().to_string_lossy();
                     !ignore::is_ignored_dir(&dir_name)
                 } else {
                     true
                 }
             })
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if !path.is_file() {
+            .build();
+
+        for entry in walker.filter_map(|e| e.ok()) {
+            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                 continue;
             }
 
-            if let Some(ext) = path.extension() {
-                let ext_str = ext.to_string_lossy();
-                if extensions.iter().any(|&e| e == ext_str) {
-                    match Self::compute_file_metadata_single(path) {
-                        Ok(metadata) => {
-                            metadata_map.insert(path.to_path_buf(), metadata);
-                        }
-                        Err(_) => {
-                            // Skip files we can't read
-                            continue;
-                        }
+            let path = entry.path();
+            let matches_extension = if extensions.is_empty() {
+                true
+            } else {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| extensions.contains(&ext))
+                    .unwrap_or(false)
+            };
+
+            if matches_extension {
+                match Self::compute_file_metadata_single(path) {
+                    Ok(metadata) => {
+                        metadata_map.insert(path.to_path_buf(), metadata);
+                    }
+                    Err(_) => {
+                        // Skip files we can't read
+                        continue;
                     }
                 }
             }
@@ -232,39 +242,55 @@ impl CacheManager {
         root: &Path,
         extensions: &[String],
     ) -> Result<HashMap<PathBuf, (u64, SystemTime)>> {
-        use walkdir::WalkDir;
-
         let mut stats = HashMap::new();
 
-        for entry in WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
+        let walker = WalkBuilder::new(root)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(false)
             .filter_entry(|e| {
-                if e.file_type().is_dir() {
+                if e.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                     let dir_name = e.file_name().to_string_lossy();
                     !ignore::is_ignored_dir(&dir_name)
                 } else {
                     true
                 }
             })
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if !path.is_file() {
+            .build();
+
+        for entry in walker.filter_map(|e| e.ok()) {
+            if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                 continue;
             }
 
-            if let Some(ext) = path.extension() {
-                let ext_str = ext.to_string_lossy();
-                if extensions.iter().any(|e| e == &ext_str) {
-                    match fs::metadata(path) {
-                        Ok(metadata) => {
-                            let size = metadata.len();
-                            let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                            stats.insert(path.to_path_buf(), (size, mtime));
-                        }
-                        Err(_) => continue,
+            let path = entry.path();
+            let language = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(Language::from_extension)
+                .unwrap_or(Language::Unknown);
+            if language == Language::Unknown {
+                continue;
+            }
+
+            let matches_extension = if extensions.is_empty() {
+                true
+            } else {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| extensions.iter().any(|e| e == ext))
+                    .unwrap_or(false)
+            };
+
+            if matches_extension {
+                match fs::metadata(path) {
+                    Ok(metadata) => {
+                        let size = metadata.len();
+                        let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        stats.insert(path.to_path_buf(), (size, mtime));
                     }
+                    Err(_) => continue,
                 }
             }
         }
@@ -333,6 +359,7 @@ impl CacheManager {
             }
         }
 
+        Self::sync_metadata_with_index(index, &mut file_metadata)?;
         Self::assert_metadata_consistency(index, &file_metadata)?;
 
         let cache_key = Self::compute_cache_key(root, extensions)?;
@@ -363,6 +390,23 @@ impl CacheManager {
         Self::ensure_gitignore(root, cache_dir)?;
 
         Ok(metadata)
+    }
+
+    fn sync_metadata_with_index(
+        index: &CodeIndex,
+        file_metadata: &mut HashMap<PathBuf, FileMetadata>,
+    ) -> Result<()> {
+        let indexed_paths: HashSet<PathBuf> = index.files().map(|file| file.path.clone()).collect();
+        file_metadata.retain(|path, _| indexed_paths.contains(path));
+
+        for file in index.files() {
+            if !file_metadata.contains_key(&file.path) {
+                let metadata = Self::compute_file_metadata_single(&file.path)?;
+                file_metadata.insert(file.path.clone(), metadata);
+            }
+        }
+
+        Ok(())
     }
 
     fn assert_metadata_consistency(
@@ -537,6 +581,7 @@ impl CacheManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::indexer::index_directory;
     use std::fs;
     use tempfile::TempDir;
 
@@ -587,5 +632,40 @@ mod tests {
         let hash2 = CacheManager::compute_file_hash(&file_path).unwrap();
 
         assert_ne!(hash1, hash2);
+    }
+
+    #[test]
+    fn test_cache_metadata_respects_gitignore() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("ignored")).unwrap();
+        fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        fs::write(
+            root.join("src/keep.ts"),
+            "export function keep() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ignored/skip.ts"),
+            "export function skip() { return 2; }\n",
+        )
+        .unwrap();
+
+        let index = index_directory(root, &["ts"]).unwrap();
+        assert_eq!(index.total_files(), 1);
+
+        let metadata = CacheManager::save(&index, root, &["ts"], None).unwrap();
+
+        assert_eq!(metadata.file_count, 1);
+        assert_eq!(metadata.file_metadata.len(), 1);
+        assert!(metadata
+            .file_metadata
+            .contains_key(&root.join("src/keep.ts")));
+        assert!(!metadata
+            .file_metadata
+            .contains_key(&root.join("ignored/skip.ts")));
     }
 }
